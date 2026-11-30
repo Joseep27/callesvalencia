@@ -259,7 +259,7 @@ function wrap(name) {
   if (typeof original !== 'function') return;
   window[name] = function (...args) { const result = original.apply(this, args); schedule(); return result; };
 }
-['saveStorage', 'saveOverrides', 'saveHist', 'saveDeleted', 'saveStreetOverrides', 'saveGeo',
+['saveStorage', 'saveOverrides', 'saveHist', 'saveDeleted', 'saveStreetOverrides', 'saveAddedStreets', 'saveGeo',
   'savePlan', 'saveGrupoSel', 'setAnswerMode', 'advancePersistentAllQueue', 'importFullBackupText',
   'bootstrapExistingThemes'].forEach(wrap);
 
