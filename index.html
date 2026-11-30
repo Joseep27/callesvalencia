@@ -298,6 +298,20 @@
     color: var(--muted);
   }
   .tab:hover { color: var(--text); }
+  button.tab { font-family: inherit; background: transparent; border: 0; border-bottom: 3px solid transparent; }
+  .add-street-dialog { margin: auto; color: var(--text); width: min(92vw, 480px); max-height: 90dvh; overflow: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 24px; }
+  .add-street-dialog::backdrop { background: rgba(0,0,0,.75); }
+  .add-street-dialog p { font-size: 16px; line-height: 1.4; color: var(--muted); margin-bottom: 16px; }
+  .add-street-fields { display: grid; gap: 14px; }
+  .add-street-fields label { display: grid; gap: 6px; font-size: 16px; }
+  .add-street-fields input, .add-street-fields select { width: 100%; padding: 10px 12px; font: inherit; font-size: 16px; color: var(--text); background: var(--surface2); border: 1px solid var(--border); border-radius: 8px; }
+  .add-street-fields input:focus, .add-street-fields select:focus { outline: 2px solid var(--theme); outline-offset: 2px; }
+  .add-street-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 20px; }
+  .add-street-actions button { font: inherit; font-size: 16px; padding: 10px 16px; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; background: var(--surface2); color: var(--text); }
+  .add-street-actions button[type="submit"] { background: var(--theme); color: var(--bg); font-weight: 700; }
+  #add-street-message { font-size: 16px; margin-top: 14px; }
+  #add-street-message.error { color: var(--wrong); }
+  #add-street-message.ok { color: var(--correct); }
   .tab.active { color: var(--text); }
   .tab[data-zone="todas"].active { border-color: var(--text); }
   .tab[data-zone="no-aprendidas"].active { border-color: var(--wrong); color: var(--wrong); }
@@ -836,6 +850,7 @@
   <div class="tab" data-zone="plan" id="tab-plan" style="display:none;">🗓 Plan</div>
   <div class="tab" data-zone="stats">📊 Stats</div>
   <div class="tab" data-zone="historial">📝 Historial</div>
+  <button type="button" class="tab" id="add-street-button">＋ Añadir calles</button>
 </div>
 
 <div class="mastery-global">
@@ -1035,6 +1050,22 @@
   </div>
 
 </main>
+
+<dialog class="add-street-dialog" id="add-street-dialog" aria-labelledby="add-street-title">
+  <h2 id="add-street-title">Añadir calle</h2>
+  <p>La calle se guardará en este navegador y estará disponible en No aprendidas y en su parque.</p>
+  <form id="add-street-form">
+    <div class="add-street-fields">
+      <label>Nombre de la calle<input id="add-street-name" name="calle" maxlength="160" autocomplete="off" required></label>
+      <label>Parque actuante<select id="add-street-park" name="parque" required><option value="">Selecciona un parque</option></select></label>
+      <label>Apoyo<select id="add-street-support" name="apoyo" required><option value="">Selecciona un parque</option></select></label>
+      <label>Categoría<input id="add-street-category" name="categoria" list="street-category-options" maxlength="100" autocomplete="off" placeholder="Elige una categoría o escribe una nueva" required></label>
+      <datalist id="street-category-options"></datalist>
+    </div>
+    <div id="add-street-message" role="status" aria-live="polite"></div>
+    <div class="add-street-actions"><button type="button" id="add-street-close">Cerrar</button><button type="submit">Guardar calle</button></div>
+  </form>
+</dialog>
 
 <script>
 // ============================================================
@@ -1790,6 +1821,33 @@ const OVR_KEY  = 'quiz_calles_vlc_v2_OVERRIDES';
 const HIST_KEY = 'quiz_calles_vlc_v2_HISTORIAL';
 const DELETED_KEY = 'quiz_calles_vlc_v2_DELETED';
 const STREET_OVERRIDES_KEY = 'quiz_calles_vlc_v2_STREET_OVERRIDES';
+const ADDED_STREETS_KEY = 'quiz_calles_vlc_v2_ADDED_STREETS';
+
+function streetNameId(value) { return String(value || '').trim().replace(/\s+/g, ' ').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('es'); }
+function validateAddedStreet(value) {
+  if (!value || typeof value !== 'object') return null;
+  const calle = typeof value.calle === 'string' ? value.calle.trim().replace(/\s+/g, ' ') : '';
+  const grupo = typeof value.grupo === 'string' ? value.grupo.trim().replace(/\s+/g, ' ') : '';
+  const zone = normalizeParkName(value.zone);
+  const support = normalizeParkName(value.salidas?.[0]?.[1]);
+  if (!calle || calle.length > 160 || !grupo || grupo.length > 100 || !zone || !support || zone === support || grupo === 'todas') return null;
+  return { calle, grupo, zone, salidas: [[zone, support]], user: typeof value.user === 'string' ? value.user : '', ts: Number(value.ts) || 0 };
+}
+function loadAddedStreets() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(ADDED_STREETS_KEY));
+    const result = Object.create(null);
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) Object.values(raw).forEach(value => {
+      const street = validateAddedStreet(value);
+      if (street) result[streetNameId(street.calle)] = street;
+    });
+    return result;
+  } catch { return Object.create(null); }
+}
+function saveAddedStreets(streets) {
+  // Propagamos errores de almacenamiento para no anunciar un guardado fallido.
+  localStorage.setItem(ADDED_STREETS_KEY, JSON.stringify(streets));
+}
 
 function loadOverrides() { try { return JSON.parse(localStorage.getItem(OVR_KEY)) || {}; } catch { return {}; } }
 function saveOverrides(o) { try { localStorage.setItem(OVR_KEY, JSON.stringify(o)); } catch {} }
@@ -1803,6 +1861,20 @@ function saveStreetOverrides() { try { localStorage.setItem(STREET_OVERRIDES_KEY
 let OVERRIDES = loadOverrides();
 let DELETED_STREETS = loadDeleted();
 let STREET_OVERRIDES = loadStreetOverrides();
+let ADDED_STREETS = loadAddedStreets();
+
+function refreshAddedStreets() {
+  for (let i = ALL_ENTRIES.length - 1; i >= 0; i--) if (ALL_ENTRIES[i].added) ALL_ENTRIES.splice(i, 1);
+  const names = new Set(ALL_ENTRIES.map(e => streetNameId(e.origCalle || e.calle)));
+  Object.values(ADDED_STREETS).forEach(value => {
+    const e = validateAddedStreet(value);
+    if (!e || names.has(streetNameId(e.calle))) return;
+    names.add(streetNameId(e.calle));
+    ALL_ENTRIES.push({ ...e, origCalle: e.calle, origZone: e.zone, _origSalidas: e.salidas.map(s => [...s]), added: true });
+  });
+  GRUPOS.splice(0, GRUPOS.length, ...[...new Set(ALL_ENTRIES.map(e => e.grupo))].filter(Boolean).sort((a,b) => a.localeCompare(b, 'es')));
+}
+refreshAddedStreets();
 
 ALL_ENTRIES.forEach(e => {
   e.origCalle = e.calle;
@@ -2455,7 +2527,7 @@ function populateGrupoSelect(zone = currentZone) {
   GRUPOS.forEach(g => { counts[g] = base.filter(e => e.grupo === g).length; });
   const sel = document.getElementById('grupo-filter-select');
   sel.innerHTML = '<option value="todas">Todos los grupos (' + base.length + ')</option>' +
-    GRUPOS.map(g => '<option value="' + g.replace(/"/g, '&quot;') + '">' + g + ' (' + (counts[g] || 0) + ')</option>').join('');
+    GRUPOS.map(g => '<option value="' + escPlan(g) + '">' + escPlan(g) + ' (' + (counts[g] || 0) + ')</option>').join('');
   const selected = getGrupoSel(zone);
   sel.value = [...sel.options].some(o => o.value === selected) ? selected : 'todas';
 }
@@ -2673,7 +2745,7 @@ function startQuiz(zone) {
     document.getElementById('completed-card').classList.remove('show');
     const grupoSel = getGrupoSel(zone);
     const grupoTxt = isGlobalQuestionMode(zone) && grupoSel !== 'todas'
-      ? ` del grupo «${grupoSel}»` : '';
+      ? ` del grupo «${escPlan(grupoSel)}»` : '';
     const msg = zone === 'consolidacion' ? 'No hay calles aprendidas disponibles. Recupéralas en No aprendidas / Repaso.' : zone === 'no-aprendidas' ? 'Ya has aprendido todas las calles de este grupo.' : zone === 'repaso'
       ? (grupoTxt
           ? `No hay calles falladas${grupoTxt} (aún).<br>¡Sigue practicando ese grupo!`
@@ -2726,7 +2798,7 @@ function renderQuestion() {
   const hideColor = isGlobalQuestionMode(currentZone);
   card.className = 'quiz-card ' + (hideColor ? 'zone-hidden' : 'zone-' + e.zone.toLowerCase());
 
-  document.getElementById('calle-nombre').innerHTML = e.calle + (e.modified ? '<span class="mod-badge">modificada</span>' : '');
+  document.getElementById('calle-nombre').innerHTML = escPlan(e.calle) + (e.modified ? '<span class="mod-badge">modificada</span>' : '');
   const hideTheme = currentZone === 'consolidacion' || currentZone === 'todas' || currentZone === 'no-aprendidas' || activePlanReviewGroup || e.grupo === 'Calles del Saler';
   document.getElementById('calle-grupo').textContent = hideTheme ? '' : e.grupo;
   const multiWarning = document.getElementById('multi-answer-warning');
@@ -3024,7 +3096,7 @@ function statsTableHTML(scope, grupo) {
     const streak = e.rec.streak || 0;
     const streakLabel = streak > 0 ? `<span style="color:var(--correct);font-size:11px">🔥${streak}</span>` : '';
     return `<tr>
-      <td><span class="bar-mini" style="width:${barW}px"></span> ${e.calle} ${streakLabel}</td>
+      <td><span class="bar-mini" style="width:${barW}px"></span> ${escPlan(e.calle)} ${streakLabel}</td>
       <td><span class="badge-parque ${badgeClass}">${e.zone}</span></td>
       <td style="text-align:right"><strong>${e.dominio}%</strong></td>
       <td>${escPlan(reinforceReason(e.rec))}</td>
@@ -3050,6 +3122,63 @@ function renderStats() {
 // ============================================================
 // MODIFICAR Y ELIMINAR CALLE
 // ============================================================
+function addStreetMessage(text, kind = '') {
+  const node = document.getElementById('add-street-message');
+  node.textContent = text;
+  node.className = kind;
+}
+function openAddStreetDialog() {
+  const form = document.getElementById('add-street-form');
+  form.reset();
+  addStreetMessage('');
+  const options = '<option value="">Selecciona un parque</option>' + PARK_OPTIONS.map(p => `<option value="${p}">${p}</option>`).join('');
+  document.getElementById('add-street-park').innerHTML = options;
+  document.getElementById('add-street-support').innerHTML = options;
+  document.getElementById('street-category-options').innerHTML = GRUPOS.map(g => `<option value="${escPlan(g)}"></option>`).join('');
+  document.getElementById('add-street-dialog').showModal();
+  document.getElementById('add-street-name').focus();
+}
+function submitAddedStreet(event) {
+  event.preventDefault();
+  const name = document.getElementById('add-street-name').value;
+  const park = document.getElementById('add-street-park').value;
+  const support = document.getElementById('add-street-support').value;
+  const category = document.getElementById('add-street-category').value.trim().replace(/\s+/g, ' ');
+  const existingCategory = GRUPOS.find(g => streetNameId(g) === streetNameId(category));
+  const street = validateAddedStreet({ calle: name, zone: park, grupo: existingCategory || category, salidas: [[park, support]], user: CURRENT_USER, ts: Date.now() });
+  if (!street) {
+    addStreetMessage(park && park === support ? 'El parque actuante y el apoyo deben ser distintos.' : 'Completa los cuatro campos con datos válidos. La categoría no puede llamarse «todas».', 'error');
+    return;
+  }
+  const id = streetNameId(street.calle);
+  const saved = loadAddedStreets();
+  if (Object.hasOwn(saved, id) || ALL_ENTRIES.some(e => streetNameId(e.calle) === id || streetNameId(e.origCalle) === id)) {
+    addStreetMessage('Esta calle ya existe. Puedes modificarla desde el cuestionario.', 'error');
+    return;
+  }
+  const next = Object.assign(Object.create(null), saved, { [id]: street });
+  try { saveAddedStreets(next); }
+  catch {
+    addStreetMessage('No se ha podido guardar la calle. Comprueba que el navegador permite guardar datos y que hay espacio disponible.', 'error');
+    return;
+  }
+  ADDED_STREETS = next;
+  refreshAddedStreets();
+  applyOverrides();
+  const history = loadHist();
+  history.push({ calle: street.calle, grupo: street.grupo, z1: park, z2: support, origZone: park, origCalle: street.calle, user: CURRENT_USER, ts: street.ts, type: 'add' });
+  saveHist(history);
+  renderMastery();
+  updateGrupoFilterUI(currentZone);
+  renderAllHistLists();
+  document.getElementById('add-street-form').reset();
+  document.getElementById('street-category-options').innerHTML = GRUPOS.map(g => `<option value="${escPlan(g)}"></option>`).join('');
+  addStreetMessage(`«${street.calle}» guardada. Ya puedes estudiarla en No aprendidas o ${park}.`, 'ok');
+  document.getElementById('add-street-name').focus();
+}
+document.getElementById('add-street-form').addEventListener('submit', submitAddedStreet);
+document.getElementById('add-street-close').addEventListener('click', () => document.getElementById('add-street-dialog').close());
+
 function answerRowHTML(pair = ['', '']) {
   const options = PARK_OPTIONS.map(p => '<option value="' + p + '"></option>').join('');
   return '<div class="mod-answer-row"><div class="input-group"><label>1ª Salida</label><input class="mod-input mod-answer-p1" list="zonas-list" value="' + escPlan(pair[0] || '') + '"></div>' +
@@ -3170,11 +3299,14 @@ function histListHTML(scope) {
   const zc = z => 'hz-' + (z || '').toLowerCase();
 
   return idx.reverse().map(({ h, i }) => {
+    const raw = h;
+    h = Object.fromEntries(Object.entries(h).map(([key, value]) => [key, typeof value === 'string' ? escPlan(value) : value]));
     const isRev = h.type === 'revert';
+    if (h.type === 'add') return `<div class="hist-item"><span class="hcalle">${h.calle}</span><span class="harrow">· añadida</span><span class="hzone ${zc(h.z1)}">${h.z1}</span><span>Apoyo: ${h.z2} · ${h.grupo || ''}</span><span class="hmeta">${h.user || '?'} · ${fmtDate(h.ts)}</span></div>`;
     const isDelete = h.type === 'delete';
     if (isDelete) return '<div class="hist-item"><span class="hcalle">' + h.calle + '</span><span class="harrow">· eliminada</span><span class="hmeta">' + (h.user || '?') + ' · ' + fmtDate(h.ts) + '</span></div>';
     const canRevert = revertibleIdx.has(i);
-    const key = (h.origCalle || h.calle) + '|||' + (h.origZone || h.from);
+    const key = escPlan((raw.origCalle || raw.calle) + '|||' + (raw.origZone || raw.from));
     return `<div class="hist-item ${isRev ? 'revert' : ''}">
       <span class="hcalle">${h.calle}</span>
       <span class="harrow">·</span>
@@ -3232,7 +3364,7 @@ function belowScope() {
 function renderBelowQuiz() {
   const scope = belowScope();
   const grupo = activePlanReviewGroup || (isGlobalQuestionMode(currentZone) ? grupoFiltroActivo() : null);
-  const label = grupo ? ' de «' + grupo + '»' : (scope === 'todas' ? '' : ' de ' + capZone(scope));
+  const label = grupo ? ' de «' + escPlan(grupo) + '»' : (scope === 'todas' ? '' : ' de ' + capZone(scope));
   document.getElementById('below-quiz').innerHTML = `
     <div class="collapsible" data-scope="${scope}">
       <div class="collapsible-head"><span class="arrow">▶</span> 🧠 Calles a reforzar${label}</div>
@@ -3252,7 +3384,7 @@ function copyForExcel() {
   const hist = loadHist();
   if (!hist.length) { alert('No hay nada que copiar todavía.'); return; }
   const rows = hist.map(h =>
-    [h.calle, h.from || '', h.z1, h.z2, h.type === 'revert' ? 'revertida' : 'modificada', h.user || '', new Date(h.ts).toLocaleString('es-ES')].join('\t')
+    [h.calle, h.from || '', h.z1, h.z2, ({add:'añadida', delete:'eliminada', revert:'revertida'})[h.type] || 'modificada', h.user || '', new Date(h.ts).toLocaleString('es-ES')].join('\t')
   );
   const header = ['Calle', 'Zona anterior', '1ª salida', '2ª salida', 'Acción', 'Usuario', 'Fecha'].join('\t');
   const text = header + '\n' + rows.join('\n');
@@ -3262,7 +3394,7 @@ function copyForExcel() {
 }
 
 function exportData() {
-  const payload = { overrides: loadOverrides(), streetOverrides: loadStreetOverrides(), deleted: [...DELETED_STREETS], historial: loadHist(), exportedBy: CURRENT_USER, at: Date.now() };
+  const payload = { overrides: loadOverrides(), streetOverrides: loadStreetOverrides(), addedStreets: loadAddedStreets(), deleted: [...DELETED_STREETS], historial: loadHist(), exportedBy: CURRENT_USER, at: Date.now() };
   const text = JSON.stringify(payload);
   const blob = new Blob([text], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -3278,7 +3410,18 @@ function exportData() {
 function importData(text) {
   let data;
   try { data = JSON.parse(text); } catch { alert('El texto pegado no es válido.'); return; }
-  if (!data || (!data.overrides && !data.streetOverrides && !data.deleted && !data.historial)) { alert('No se reconoce el contenido.'); return; }
+  if (!data || (!data.overrides && !data.streetOverrides && !data.addedStreets && !data.deleted && !data.historial)) { alert('No se reconoce el contenido.'); return; }
+
+  if (data.addedStreets && typeof data.addedStreets === 'object' && !Array.isArray(data.addedStreets)) {
+    const added = loadAddedStreets();
+    Object.values(data.addedStreets).forEach(value => {
+      const street = validateAddedStreet(value);
+      if (street && !Object.hasOwn(added, streetNameId(street.calle))) added[streetNameId(street.calle)] = street;
+    });
+    try { saveAddedStreets(added); } catch { alert('No se pudieron guardar las calles importadas.'); return; }
+    ADDED_STREETS = added;
+    refreshAddedStreets();
+  }
 
   // Fusionar overrides: gana el más reciente por timestamp
   const cur = loadOverrides();
@@ -3304,6 +3447,8 @@ function importData(text) {
 
   applyOverrides();
   renderAllHistLists();
+  renderMastery();
+  updateGrupoFilterUI(currentZone);
   const box = document.getElementById('import-box');
   box.value = ''; box.classList.remove('open');
   alert('Importado y fusionado correctamente.');
@@ -3353,6 +3498,12 @@ function importFullBackupText(text) {
     }
     try { localStorage.setItem(key, JSON.stringify(merged)); accepted++; } catch {}
   });
+  ADDED_STREETS = loadAddedStreets();
+  OVERRIDES = loadOverrides();
+  STREET_OVERRIDES = loadStreetOverrides();
+  DELETED_STREETS = loadDeleted();
+  refreshAddedStreets();
+  applyOverrides();
   store = migrateUserData(CURRENT_USER);
   if (CURRENT_USER === 'Josep') { bootstrapExistingThemes(); renderStudyPlan(); }
   renderMastery(); startQuiz('todas');
@@ -3373,6 +3524,7 @@ document.getElementById('backup-file-input').addEventListener('change', async e 
 document.getElementById('tabs').addEventListener('click', e => {
   const tab = e.target.closest('.tab');
   if (!tab) return;
+  if (tab.id === 'add-street-button') { openAddStreetDialog(); return; }
   const zone = tab.dataset.zone;
   activePlanReviewGroup = null;
 
@@ -3607,6 +3759,7 @@ document.getElementById('nota-textarea').addEventListener('blur', () => {
 document.addEventListener('keydown', e => {
   if (e.key !== 'Enter') return;
   const active = document.activeElement;
+  if (document.getElementById('add-street-dialog').open) return;
   const modPanelOpen = document.getElementById('modify-panel').classList.contains('open');
   if (modPanelOpen && active && active.matches('#mod-calle, .mod-answer-p1, .mod-answer-p2')) {
     e.preventDefault();
