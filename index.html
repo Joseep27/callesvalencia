@@ -808,6 +808,8 @@
     .park-buttons { grid-template-columns:repeat(2,minmax(0,1fr)); }
   }
 </style>
+<link rel="stylesheet" href="./image-notes.css">
+<script src="./image-notes.js"></script>
 </head>
 <body>
 
@@ -2818,6 +2820,7 @@ function renderQuestion() {
   document.getElementById('nota-body').classList.remove('visible');
   document.getElementById('nota-toggle').classList.remove('open');
   updateNoteFlag();
+  ImageNotes.refresh();
   updateAprendidaBtn(rec);
 
   const selP = document.getElementById('sel-primero');
@@ -3860,6 +3863,16 @@ document.getElementById('switch-user-btn').addEventListener('click', () => {
 // ============================================================
 // INIT
 // ============================================================
+
+ImageNotes.mount({
+  noteSelector: '.nota-section',
+  storage: localStorage,
+  getContext: () => {
+    const e = queue[qIndex];
+    return CURRENT_USER && e ? { key: 'quiz_calles_vlc_v2_IMAGES_' + CURRENT_USER, id: e.origCalle || e.calle } : null;
+  }
+});
+
 // Start on user select screen - app starts after user picks
 </script>
 </div><!-- #app -->
@@ -3873,7 +3886,7 @@ document.getElementById('switch-user-btn').addEventListener('click', () => {
       <div class="sync-actions"><button type="button" id="sync-sign-in">Entrar</button><button type="button" id="sync-sign-up">Crear acceso</button></div>
     </div>
     <div id="sync-signed-in" hidden>
-      <p class="sync-copy">Los perfiles Josep y Tudón, las notas, planes y ajustes de este callejero se sincronizan sin borrar la copia local.</p>
+      <p class="sync-copy">Los perfiles Josep y Tudón, las notas, imágenes, planes y ajustes de este callejero se sincronizan sin borrar la copia local.</p>
       <div id="sync-user-email"></div>
       <div class="sync-actions"><button type="button" id="sync-now">Sincronizar ahora</button><button type="button" id="sync-sign-out">Salir</button></div>
     </div>

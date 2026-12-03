@@ -118,6 +118,13 @@ function mergeConflict(key, remoteRaw, localRaw, baseRaw) {
     }
     return JSON.stringify(values);
   }
+  if (key.startsWith('quiz_calles_vlc_v2_IMAGES_') && remote && local) {
+    const images = { ...remote };
+    for (const [id, record] of Object.entries(local)) {
+      if (!images[id] || Number(record.updatedAt || 0) >= Number(images[id].updatedAt || 0)) images[id] = record;
+    }
+    return JSON.stringify(images);
+  }
   if (remote && local && !Array.isArray(remote) && !Array.isArray(local) && typeof remote === 'object' && typeof local === 'object')
     return JSON.stringify({ ...remote, ...local });
   return localRaw;
@@ -145,6 +152,7 @@ function apply(snapshot) {
     localStorage.setItem(key, raw);
     changed = true;
   }
+  window.dispatchEvent(new Event('image-notes-refresh'));
   return changed;
 }
 function status(kind, text) {
@@ -249,6 +257,7 @@ async function push() {
     if (pushAgain) { pushAgain = false; push(); }
   }
 }
+window.addEventListener('image-notes-change', () => schedule());
 function schedule() {
   localStorage.setItem(DIRTY_KEY, '1');
   clearTimeout(timer);
