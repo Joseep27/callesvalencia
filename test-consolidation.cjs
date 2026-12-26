@@ -21,9 +21,9 @@ function env(source = html, saved = new Map()) {
   };
   const entries = Array.from({length:724}, (_,i)=>({calle:'Calle '+i,origZone:'Norte',zone:'Norte'}));
   const s = {console, CURRENT_USER:'Josep',currentZone:'consolidacion',store:{},queue:[],qIndex:0,
-    answered:false,sessionOk:0,sessionFail:0,answerMode:'text',activePlanReviewGroup:null,onlyFailed:false,
+    answered:false,sessionOk:0,sessionFail:0,answerMode:'text',exitCount:2,activePlanReviewGroup:null,onlyFailed:false,
     activeEntries:()=>entries,parseJSONStorage:k=>JSON.parse(saved.get(k)||'null'),
-    localStorage:{setItem:(k,v)=>saved.set(k,v)},todayISO:()=> '2026-10-30',
+    localStorage:{getItem:k=>saved.get(k)??null,setItem:(k,v)=>saved.set(k,v)},window:{dispatchEvent(){}},Event:class {},todayISO:()=> '2026-10-30',
     document:{getElementById:node,querySelectorAll:()=>[]},alert:m=>{throw Error(m)},
     getRecord:k=>s.store[k],getGrupoSel:()=> 'todas',
     validAnswersForQuestion:()=>[['Norte','Central']],addRecentAttempt(){},advancePersistentAllQueue(){},
@@ -36,7 +36,7 @@ function env(source = html, saved = new Map()) {
 }
 function answer(e, correct) {
   e.node('sel-primero').value=correct?'Norte':'Oeste'; e.node('sel-apoyo').value='Central';
-  e.s.answered=false; e.s.checkAnswer();
+  e.s.answered=false; e.s.consolidationQueueRound=e.s.loadConsolidation?.().round; e.s.checkAnswer();
 }
 const e=env();
 e.s.queue=e.s.consolidationEntries();

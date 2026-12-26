@@ -2550,6 +2550,8 @@ let qIndex = 0;
 let answered = false;
 let sessionOk = 0;
 let sessionFail = 0;
+let cloudConsolidationQueueChanged = false;
+let consolidationQueueRound = null;
 
 function isFailedRec(r) {
   if (!r) return false;
@@ -2686,7 +2688,14 @@ function loadConsolidation() {
     ? saved : { version: 1, round: 0, order: [], done: [], skipped: [], days: {}, target: 50 };
 }
 function saveConsolidation(state) {
-  try { localStorage.setItem(consolidationKey(), JSON.stringify(state)); return true; }
+  try {
+    const key = consolidationKey(), raw = JSON.stringify(state);
+    if (localStorage.getItem(key) !== raw) {
+      localStorage.setItem(key, raw);
+      window.dispatchEvent(new Event('consolidation-change'));
+    }
+    return true;
+  }
   catch { alert('No se ha podido guardar Consolidación. Exporta una copia antes de cerrar para conservar el progreso.'); return false; }
 }
 function consolidationEntries() {
@@ -2770,6 +2779,8 @@ function startQuiz(zone) {
   }
   document.getElementById('empty-state-card').style.display = 'none';
   queue = zone === 'consolidacion' ? entries : persistentAllQueueActive ? persistentAllEntries(entries) : shuffle(entries);
+  cloudConsolidationQueueChanged = false;
+  consolidationQueueRound = zone === 'consolidacion' ? loadConsolidation().round : null;
   qIndex = 0;
   answered = false;
   sessionOk = 0;
@@ -2949,7 +2960,7 @@ function checkAnswer() {
   if (correct && !rec.manual) rec.aprendida = rec.streak >= 5;
 
   saveRecord(e.calle, rec);
-  if (currentZone === 'consolidacion') recordConsolidation(e, correct);
+  if (currentZone === 'consolidacion' && consolidationQueueRound === loadConsolidation().round) recordConsolidation(e, correct);
   answered = true;
   document.getElementById('btn-next').disabled = false;
   document.getElementById('btn-check').textContent = 'Siguiente →';
@@ -3013,6 +3024,14 @@ function nextQuestion() {
     saveRecord(e.calle, rec);
   }
   qIndex++;
+  if (currentZone === 'consolidacion' && cloudConsolidationQueueChanged) {
+    const state = loadConsolidation();
+    const byId = new Map(uniqueStreetEntries(activeEntries()).map(entry => [entry.calle, entry]));
+    queue = state.order.map(id => byId.get(id)).filter(Boolean);
+    qIndex = 0;
+    consolidationQueueRound = state.round;
+    cloudConsolidationQueueChanged = false;
+  }
   document.getElementById('feedback-bar').classList.remove('show');
   renderQuestion();
 }
@@ -3879,6 +3898,43 @@ ImageNotes.mount({
   }
 });
 
+// Cloud sync updates persisted data, not the current screen or answer. Reload
+// the in-memory models so subsequent saves cannot overwrite remote progress.
+window.refreshAfterCloudSync = function (keys) {
+  const changed = new Set(keys);
+  const structural = [OVR_KEY, DELETED_KEY, STREET_OVERRIDES_KEY, ADDED_STREETS_KEY].some(key => changed.has(key));
+  if (structural) {
+    OVERRIDES = loadOverrides();
+    DELETED_STREETS = loadDeleted();
+    STREET_OVERRIDES = loadStreetOverrides();
+    ADDED_STREETS = loadAddedStreets();
+    refreshAddedStreets();
+    applyOverrides();
+  }
+  if (!CURRENT_USER) return;
+  if (changed.has(getLSKey())) {
+    const current = queue[qIndex];
+    const note = document.getElementById('nota-textarea');
+    const wasSaved = current && note && note.value === (store[current.calle]?.nota || '');
+    store = loadStorage();
+    if (wasSaved) note.value = store[current.calle]?.nota || '';
+    updateNoteFlag();
+  }
+  if (persistentAllQueueActive && changed.has(allQueueKey())) {
+    const latest = parseJSONStorage(allQueueKey());
+    if (latest?.version === 2 && Array.isArray(latest.order)) persistentAllQueueState = latest;
+  }
+  if (currentZone === 'consolidacion' && (changed.has(consolidationKey()) || structural)) {
+    cloudConsolidationQueueChanged = true;
+    renderConsolidation();
+  }
+  renderMastery();
+  const tab = document.querySelector('.tab.active')?.dataset.zone;
+  if (tab === 'plan' && CURRENT_USER === 'Josep') renderStudyPlan();
+  if (tab === 'stats') renderStats();
+  if (tab === 'historial') renderHistorial();
+};
+
 // Start on user select screen - app starts after user picks
 </script>
 </div><!-- #app -->
@@ -3899,7 +3955,7 @@ ImageNotes.mount({
     <div class="sync-message" id="sync-message" aria-live="polite"></div>
   </div>
 </div>
-<script type="module" src="./sync.js"></script>
+<script type="module" src="./sync.js?v=5"></script>
 <script>
 if ('serviceWorker' in navigator) window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
 </script>

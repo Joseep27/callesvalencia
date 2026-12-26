@@ -20,6 +20,9 @@ let timer = null;
 let pushing = false;
 let pushAgain = false;
 let baselineCache = null;
+let syncPromise = null;
+let retryTimer = null;
+let retryCount = 0;
 
 const element = id => document.getElementById(id);
 const same = (a, b) => a === b;
@@ -146,13 +149,17 @@ function reconcile(remoteValue, localValue, baseValue) {
   return { version: 1, values };
 }
 function apply(snapshot) {
-  let changed = false;
+  const changed = [];
   for (const [key, raw] of Object.entries(normalize(snapshot).values)) {
     if (!isAppKey(key) || typeof raw !== 'string' || localStorage.getItem(key) === raw) continue;
     localStorage.setItem(key, raw);
-    changed = true;
+    changed.push(key);
   }
-  window.dispatchEvent(new Event('image-notes-refresh'));
+  // Update the running quiz, never navigate away from the selected profile.
+  if (changed.length) {
+    window.refreshAfterCloudSync?.(changed);
+    window.dispatchEvent(new Event('image-notes-refresh'));
+  }
   return changed;
 }
 function status(kind, text) {
@@ -189,79 +196,101 @@ async function baseline() {
   if (baselineCache && localStorage.getItem(BASE_KEY)) await storeBaseline(session.user.id, baselineCache);
   return baselineCache;
 }
-async function cloudRow() {
-  const response = await supabase.from(TABLE).select('payload,updated_at').maybeSingle();
+function snapshotsEqual(a, b) {
+  const x = normalize(a).values, y = normalize(b).values;
+  const keys = new Set([...Object.keys(x), ...Object.keys(y)]);
+  return [...keys].every(key => x[key] === y[key]);
+}
+async function cloudRow(userId) {
+  const response = await supabase.from(TABLE).select('payload,updated_at').eq('user_id', userId).maybeSingle();
   if (response.error) throw response.error;
   return response.data;
 }
-async function upload(snapshot) {
-  const response = await supabase.from(TABLE)
-    .upsert({ user_id: session.user.id, payload: snapshot }, { onConflict: 'user_id' })
-    .select('updated_at').single();
+async function upload(snapshot, row, userId) {
+  // Compare-and-swap prevents a concurrent device overwriting a newer snapshot.
+  const table = supabase.from(TABLE);
+  const response = row
+    ? await table.update({ payload: snapshot }).eq('user_id', userId).eq('updated_at', row.updated_at).select('updated_at').maybeSingle()
+    : await table.insert({ user_id: userId, payload: snapshot }).select('updated_at').single();
+  if (response.error?.code === '23505' && !row) return null;
   if (response.error) throw response.error;
-  updatedAt = response.data.updated_at;
-  localStorage.setItem(USER_KEY, session.user.id);
-  await storeBaseline(session.user.id, snapshot);
-  localStorage.removeItem(DIRTY_KEY);
+  return response.data;
 }
 function syncError(error) {
   ready = false;
   status('error', '☁ Pendiente');
-  const missingTable = error?.code === '42P01' || /calles_sync_state/.test(error?.message || '');
+  const missingTable = ['42P01', 'PGRST205'].includes(error?.code);
   message(missingTable ? 'Falta crear la tabla de este callejero en Supabase. Los datos siguen en este dispositivo.'
     : `No se pudo sincronizar. Los datos siguen en este dispositivo. ${error?.message || ''}`, 'error');
 }
-async function initialSync() {
-  if (!session?.user) return;
-  ready = false;
-  status('', '☁ Sincronizando…');
-  message('Comprobando tus datos guardados…');
-  try {
-    prepareLocal();
-    const local = capture();
-    const row = await cloudRow();
-    const merged = row ? reconcile(row.payload, local, await baseline()) : local;
-    const changed = apply(merged);
-    if (!row || JSON.stringify(merged) !== JSON.stringify(normalize(row.payload))) await upload(merged);
-    else {
-      updatedAt = row.updated_at || '';
-      localStorage.setItem(USER_KEY, session.user.id);
-      await storeBaseline(session.user.id, merged);
-      localStorage.removeItem(DIRTY_KEY);
-    }
-    ready = true;
-    status('online', '☁ Sincronizado');
-    message('Datos sincronizados correctamente.', 'ok');
-    if (changed) setTimeout(() => location.reload(), 250);
-  } catch (error) { syncError(error); }
-}
-async function push() {
-  if (!session?.user || !ready) return;
-  if (pushing) { pushAgain = true; return; }
-  pushing = true;
+// All entry points share one synchronization loop. A write during a request
+// is captured again rather than clearing its dirty flag or losing its state.
+function initialSync() {
+  if (!session?.user) return Promise.resolve();
+  if (syncPromise) { pushAgain = true; return syncPromise; }
+  const userId = session.user.id;
   clearTimeout(timer);
-  status('', '☁ Sincronizando…');
-  try {
-    const row = await cloudRow();
-    const merged = row ? reconcile(row.payload, capture(), await baseline()) : capture();
-    const changed = apply(merged);
-    await upload(merged);
-    status('online', '☁ Sincronizado');
-    message('Últimos cambios guardados.', 'ok');
-    if (changed) setTimeout(() => location.reload(), 250);
-  } catch (error) {
-    localStorage.setItem(DIRTY_KEY, '1');
-    syncError(error);
-  } finally {
+  clearTimeout(retryTimer);
+  pushing = true;
+  syncPromise = (async () => {
+    status('', '☁ Sincronizando…');
+    try {
+      prepareLocal();
+      const base = await baseline();
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const row = await cloudRow(userId);
+        if (session?.user?.id !== userId) return;
+        // Capture after the async read: never apply a stale local copy.
+        const local = capture();
+        const merged = row ? reconcile(row.payload, local, base) : local;
+        apply(merged);
+        const saved = row && snapshotsEqual(merged, row.payload)
+          ? row : await upload(merged, row, userId);
+        if (session?.user?.id !== userId) return;
+        if (!saved) continue;
+        updatedAt = saved.updated_at || '';
+        localStorage.setItem(USER_KEY, userId);
+        await storeBaseline(userId, merged);
+        ready = true;
+        retryCount = 0;
+        if (snapshotsEqual(capture(), merged)) {
+          localStorage.removeItem(DIRTY_KEY);
+          status('online', '☁ Sincronizado');
+          message('Últimos cambios guardados.', 'ok');
+        } else {
+          localStorage.setItem(DIRTY_KEY, '1');
+          pushAgain = true;
+        }
+        return;
+      }
+      throw new Error('Cambios simultáneos; se reintentará la sincronización.');
+    } catch (error) {
+      localStorage.setItem(DIRTY_KEY, '1');
+      syncError(error);
+      if (session?.user?.id === userId && navigator.onLine !== false && retryCount < 3) {
+        const delay = 10000 * 2 ** retryCount++;
+        retryTimer = setTimeout(initialSync, delay);
+      }
+    }
+  })().finally(() => {
     pushing = false;
-    if (pushAgain) { pushAgain = false; push(); }
-  }
+    syncPromise = null;
+    if (pushAgain) {
+      pushAgain = false;
+      if (ready && session?.user?.id === userId && localStorage.getItem(DIRTY_KEY) === '1')
+        timer = setTimeout(initialSync, 400);
+    }
+  });
+  return syncPromise;
 }
-window.addEventListener('image-notes-change', () => schedule());
+function push() { return initialSync(); }
+window.addEventListener('image-notes-change', schedule);
+window.addEventListener('consolidation-change', schedule);
 function schedule() {
   localStorage.setItem(DIRTY_KEY, '1');
+  retryCount = 0;
   clearTimeout(timer);
-  if (ready) timer = setTimeout(push, 800);
+  if (session?.user) timer = setTimeout(push, 800);
 }
 function wrap(name) {
   const original = window[name];
@@ -269,7 +298,7 @@ function wrap(name) {
   window[name] = function (...args) { const result = original.apply(this, args); schedule(); return result; };
 }
 ['saveStorage', 'saveOverrides', 'saveHist', 'saveDeleted', 'saveStreetOverrides', 'saveAddedStreets', 'saveGeo',
-  'savePlan', 'saveGrupoSel', 'setAnswerMode', 'advancePersistentAllQueue', 'importFullBackupText',
+  'savePlan', 'saveGrupoSel', 'setAnswerMode', 'setExitCount', 'advancePersistentAllQueue', 'importFullBackupText',
   'bootstrapExistingThemes'].forEach(wrap);
 
 function openModal() { element('sync-modal').classList.add('open'); authUI(); }
@@ -298,21 +327,28 @@ element('sync-sign-up').addEventListener('click', async () => {
   if (result.data.session) { session = result.data.session; authUI(); await initialSync(); }
   else message('Confirma el acceso desde tu correo y después entra.', 'ok');
 });
-element('sync-now').addEventListener('click', async () => { if (ready) await push(); else await initialSync(); });
+element('sync-now').addEventListener('click', async () => { retryCount = 0; await initialSync(); });
 element('sync-sign-out').addEventListener('click', async () => {
-  if (ready && localStorage.getItem(DIRTY_KEY) === '1') await push();
+  if (syncPromise) await syncPromise;
+  if (localStorage.getItem(DIRTY_KEY) === '1') await push();
+  clearTimeout(timer); clearTimeout(retryTimer);
   const result = await supabase.auth.signOut();
   if (result.error) { message(result.error.message, 'error'); return; }
-  session = null; ready = false; baselineCache = null; authUI();
+  session = null; ready = false; baselineCache = null; retryCount = 0; authUI();
   message('Sesión cerrada. Los datos locales se conservan.', 'ok');
 });
 document.addEventListener('visibilitychange', () => {
   if (!session?.user) return;
-  if (document.visibilityState === 'hidden' && ready && localStorage.getItem(DIRTY_KEY) === '1') push();
+  if (document.visibilityState === 'hidden' && localStorage.getItem(DIRTY_KEY) === '1') push();
   if (document.visibilityState === 'visible' && !pushing) initialSync();
 });
-window.addEventListener('online', () => { if (session?.user) initialSync(); });
-window.addEventListener('storage', event => { if (event.key && isAppKey(event.key) && session?.user) initialSync(); });
+window.addEventListener('online', () => { retryCount = 0; if (session?.user) initialSync(); });
+window.addEventListener('storage', event => {
+  if (!event.key || !isAppKey(event.key)) return;
+  window.refreshAfterCloudSync?.([event.key]);
+  window.dispatchEvent(new Event('image-notes-refresh'));
+  if (session?.user) schedule();
+});
 
 const result = await supabase.auth.getSession();
 if (result.error) { status('error', '☁ Error de conexión'); message(result.error.message, 'error'); }
