@@ -15,11 +15,15 @@ const BASE_STORE = 'baselines';
 const GROUP_KEYS = new Set(['grupoSel_todas', 'grupoSel_no-aprendidas', 'grupoSel_repaso']);
 let session = null;
 let ready = false;
-let updatedAt = '';
 let timer = null;
 let pushing = false;
 let pushAgain = false;
 let baselineCache = null;
+let baselineUser = null;
+let deltaAvailable = true;
+let dirtySince = null;
+const PUSH_DELAY = 2500;
+const MAX_PUSH_DELAY = 8000;
 let syncPromise = null;
 let retryTimer = null;
 let retryCount = 0;
@@ -45,18 +49,27 @@ async function readStoredBaseline(userId) {
       request.onerror = () => reject(request.error);
     });
     db.close();
-    if (value) return value;
+    if (value && (!value.cloudUserId || value.cloudUserId === userId)) return value;
   } catch {}
-  try { return parse(localStorage.getItem(BASE_KEY)); }
+  try {
+    const value = parse(localStorage.getItem(BASE_KEY));
+    return value && (!value.cloudUserId || value.cloudUserId === userId) ? value : null;
+  }
   catch { return null; }
 }
-async function storeBaseline(userId, snapshot) {
-  baselineCache = snapshot;
+async function storeBaseline(userId, snapshot, updatedAt = '', migrate = false) {
+  // Save the server revision together with the exact snapshot it identifies.
+  // Legacy snapshots (without a revision) remain merge bases, not cache hits.
+  const stored = { ...normalize(snapshot), cloudUserId: userId, cloudUpdatedAt: updatedAt };
+  if (baselineUser === userId && baselineCache?.cloudUpdatedAt === updatedAt
+      && snapshotsEqual(baselineCache, stored) && !migrate) return;
+  baselineCache = stored;
+  baselineUser = userId;
   try {
     const db = await openBaselineDb();
     await new Promise((resolve, reject) => {
       const transaction = db.transaction(BASE_STORE, 'readwrite');
-      transaction.objectStore(BASE_STORE).put(snapshot, userId);
+      transaction.objectStore(BASE_STORE).put(stored, userId);
       transaction.oncomplete = () => resolve();
       transaction.onerror = () => reject(transaction.error);
       transaction.onabort = () => reject(transaction.error);
@@ -66,7 +79,7 @@ async function storeBaseline(userId, snapshot) {
   } catch {
     // La sincronización no debe fallar si el navegador no permite guardar la
     // copia técnica. Se conserva en memoria durante esta sesión.
-    try { localStorage.setItem(BASE_KEY, JSON.stringify(snapshot)); }
+    try { localStorage.setItem(BASE_KEY, JSON.stringify(stored)); }
     catch { try { localStorage.removeItem(BASE_KEY); } catch {} }
   }
 }
@@ -187,13 +200,17 @@ function prepareLocal() {
   window.migrateUserData('Josep');
   window.migrateUserData('Tudón');
 }
-async function baseline() {
-  if (localStorage.getItem(USER_KEY) !== session?.user?.id) return null;
-  if (baselineCache) return baselineCache;
-  baselineCache = await readStoredBaseline(session.user.id);
+async function baseline(userId) {
+  if (localStorage.getItem(USER_KEY) !== userId) return null;
+  if (baselineUser === userId && baselineCache) return baselineCache;
+  const stored = await readStoredBaseline(userId);
+  if (session?.user?.id !== userId || localStorage.getItem(USER_KEY) !== userId) return null;
+  baselineCache = stored;
+  baselineUser = userId;
   // Migra una copia antigua de localStorage antes de aplicar datos remotos,
   // liberando su espacio para que esos datos sí puedan guardarse.
-  if (baselineCache && localStorage.getItem(BASE_KEY)) await storeBaseline(session.user.id, baselineCache);
+  if (stored && localStorage.getItem(BASE_KEY))
+    await storeBaseline(userId, stored, stored.cloudUpdatedAt || '', true);
   return baselineCache;
 }
 function snapshotsEqual(a, b) {
@@ -201,12 +218,47 @@ function snapshotsEqual(a, b) {
   const keys = new Set([...Object.keys(x), ...Object.keys(y)]);
   return [...keys].every(key => x[key] === y[key]);
 }
-async function cloudRow(userId) {
+// Only snapshots in the exact current wire format can be patched or cached
+// by revision. Unexpected/legacy payloads always use the existing full path.
+function compatibleSnapshot(payload) {
+  return payload?.version === 1 && payload.values && typeof payload.values === 'object'
+    && !Array.isArray(payload.values) && Object.keys(payload).length === 2
+    && Object.entries(payload.values).every(([key, raw]) => isAppKey(key) && typeof raw === 'string');
+}
+async function cloudRow(userId, base, forceFull = false) {
+  const known = !forceFull && base?.cloudUserId === userId && base.cloudUpdatedAt
+    && compatibleSnapshot(normalize(base));
+  if (known) {
+    // The timestamp is tiny; only download a multi-MB snapshot if it changed.
+    const meta = await supabase.from(TABLE).select('updated_at').eq('user_id', userId).maybeSingle();
+    if (meta.error) throw meta.error;
+    if (!meta.data) return null;
+    if (meta.data.updated_at === base.cloudUpdatedAt)
+      return { payload: normalize(base), updated_at: meta.data.updated_at };
+  }
   const response = await supabase.from(TABLE).select('payload,updated_at').eq('user_id', userId).maybeSingle();
   if (response.error) throw response.error;
   return response.data;
 }
+function snapshotDelta(next, previous) {
+  const changed_values = Object.fromEntries(Object.entries(next.values).filter(([key, raw]) => previous.values[key] !== raw));
+  const removed_keys = Object.keys(previous.values).filter(key => !Object.hasOwn(next.values, key));
+  return { changed_values, removed_keys };
+}
 async function upload(snapshot, row, userId) {
+  // A changed street should never re-upload unchanged images and notes.
+  // The optional additive RPC keeps the same updated_at CAS condition; old
+  // deployments without the RPC can still use the full-snapshot endpoint.
+  if (deltaAvailable && row?.updated_at && compatibleSnapshot(row.payload) && compatibleSnapshot(snapshot)) {
+    const delta = snapshotDelta(snapshot, row.payload);
+    const response = await supabase.rpc('save_calles_sync_delta', {
+      expected_updated_at: row.updated_at, ...delta
+    }).maybeSingle();
+    if (response.error?.code === '40001') return null;
+    if (!response.error) return response.data;
+    if (!['PGRST202','42883'].includes(response.error.code)) throw response.error;
+    deltaAvailable = false;
+  }
   // Compare-and-swap prevents a concurrent device overwriting a newer snapshot.
   const table = supabase.from(TABLE);
   const response = row
@@ -231,26 +283,27 @@ function initialSync() {
   const userId = session.user.id;
   clearTimeout(timer);
   clearTimeout(retryTimer);
+  dirtySince = null;
   pushing = true;
   syncPromise = (async () => {
     status('', '☁ Sincronizando…');
     try {
       prepareLocal();
-      const base = await baseline();
+      const base = await baseline(userId);
       for (let attempt = 0; attempt < 4; attempt++) {
-        const row = await cloudRow(userId);
+        const row = await cloudRow(userId, base, attempt > 0);
         if (session?.user?.id !== userId) return;
         // Capture after the async read: never apply a stale local copy.
         const local = capture();
         const merged = row ? reconcile(row.payload, local, base) : local;
         apply(merged);
-        const saved = row && snapshotsEqual(merged, row.payload)
-          ? row : await upload(merged, row, userId);
+        const unchanged = row && snapshotsEqual(merged, row.payload);
+        const saved = unchanged ? row : await upload(merged, row, userId);
         if (session?.user?.id !== userId) return;
         if (!saved) continue;
-        updatedAt = saved.updated_at || '';
         localStorage.setItem(USER_KEY, userId);
-        await storeBaseline(userId, merged);
+        await storeBaseline(userId, merged, (!unchanged || compatibleSnapshot(row.payload)) ? saved.updated_at || '' : '');
+        if (session?.user?.id !== userId) return;
         ready = true;
         retryCount = 0;
         if (snapshotsEqual(capture(), merged)) {
@@ -278,7 +331,7 @@ function initialSync() {
     if (pushAgain) {
       pushAgain = false;
       if (ready && session?.user?.id === userId && localStorage.getItem(DIRTY_KEY) === '1')
-        timer = setTimeout(initialSync, 400);
+        timer = setTimeout(() => { if (localStorage.getItem(DIRTY_KEY) === '1') initialSync(); }, 400);
     }
   });
   return syncPromise;
@@ -287,10 +340,18 @@ function push() { return initialSync(); }
 window.addEventListener('image-notes-change', schedule);
 window.addEventListener('consolidation-change', schedule);
 function schedule() {
+  // Some UI saves do not actually change data. Avoid generating requests
+  // for these, but re-check any edits that occur during an in-flight write.
+  if (ready && !syncPromise && baselineUser === session?.user?.id && baselineCache?.cloudUpdatedAt
+      && snapshotsEqual(capture(), baselineCache)) return;
   localStorage.setItem(DIRTY_KEY, '1');
   retryCount = 0;
   clearTimeout(timer);
-  if (session?.user) timer = setTimeout(push, 800);
+  if (!session?.user || navigator.onLine === false) return;
+  const now = Date.now();
+  if (dirtySince === null) dirtySince = now;
+  const delay = Math.min(PUSH_DELAY, Math.max(0, MAX_PUSH_DELAY - (now - dirtySince)));
+  timer = setTimeout(() => { if (localStorage.getItem(DIRTY_KEY) === '1') push(); }, delay);
 }
 function wrap(name) {
   const original = window[name];
@@ -334,7 +395,7 @@ element('sync-sign-out').addEventListener('click', async () => {
   clearTimeout(timer); clearTimeout(retryTimer);
   const result = await supabase.auth.signOut();
   if (result.error) { message(result.error.message, 'error'); return; }
-  session = null; ready = false; baselineCache = null; retryCount = 0; authUI();
+  session = null; ready = false; baselineCache = null; baselineUser = null; deltaAvailable = true; dirtySince = null; retryCount = 0; authUI();
   message('Sesión cerrada. Los datos locales se conservan.', 'ok');
 });
 document.addEventListener('visibilitychange', () => {

@@ -8,11 +8,16 @@ const w=dom.window,c=dom.getInternalVMContext(),d=w.document;
 w.alert=msg=>{throw Error(msg)};
 const run=s=>vm.runInContext(s,c),p='quiz_calles_vlc_v2_',ck=p+'CONSOLIDATION_Tudón',pk=p+'Tudón',jk=p+'Josep';
 const S=values=>({version:1,values:Object.fromEntries(Object.entries(values).map(([k,v])=>[k,typeof v==='string'?v:JSON.stringify(v)]))});
-let row=null,rev=0,writes=0,conflict=null,fail=false;
+let row=null,rev=0,writes=0,conflict=null,fail=false;const transfers=[];
 const replace=v=>{row={payload:structuredClone(v),updated_at:String(++rev)}};
 w.mockSupabase={auth:{getSession:async()=>({data:{session:{user:{id:'fake',email:'test@example.invalid'}}},error:null})},
- from(){let op='read',payload,where={};const q={select(){return q},update(d){op='update';payload=d.payload;return q},insert(d){op='insert';payload=d.payload;return q},eq(k,v){where[k]=v;return q},maybeSingle(){return go()},single(){return go()}};
- async function go(){if(op==='read'){if(fail)throw Error('offline');return {data:structuredClone(row),error:null}}
+ rpc(name,args){assert.equal(name,'save_calles_sync_delta');return {async maybeSingle(){
+  transfers.push('delta');if(conflict){replace(conflict);conflict=null;}
+  if(args.expected_updated_at!==row?.updated_at)return {data:null,error:{code:'40001'}};
+  const next=structuredClone(row.payload);for(const key of args.removed_keys)delete next.values[key];Object.assign(next.values,args.changed_values);replace(next);writes++;return {data:{updated_at:row.updated_at},error:null};
+ }}},
+ from(){let op='read',payload,where={},fields;const q={select(f){fields=f;return q},update(d){op='update';payload=d.payload;return q},insert(d){op='insert';payload=d.payload;return q},eq(k,v){where[k]=v;return q},maybeSingle(){return go()},single(){return go()}};
+ async function go(){if(op==='read'){if(fail)throw Error('offline');transfers.push(fields==='updated_at'?'meta':'full');return {data:structuredClone(fields==='updated_at'&&row?{updated_at:row.updated_at}:row),error:null}}
  if(conflict){replace(conflict);conflict=null}if(op==='update'&&where.updated_at!==row?.updated_at)return {data:null,error:null};
  if(op==='insert'&&row)return {data:null,error:{code:'23505'}};replace(payload);writes++;return {data:{updated_at:row.updated_at},error:null}}
  return q;}};
@@ -47,6 +52,6 @@ function answer(){const [a,b]=run('validAnswersForQuestion(queue[qIndex])[0]');d
   click('.tab[data-zone="'+zone+'"]');assert.equal(d.getElementById('app').style.display,'block');
  }
  click('#switch-user-btn');click('.user-btn[data-user="Josep"]');click('.tab[data-zone="plan"]');assert.equal(run('CURRENT_USER'),'Josep');assert.equal(d.getElementById('study-plan').style.display,'block');
- await sleep(1200);await wait(synched);const before=writes;click('#sync-now');await wait(synched);assert.equal(writes,before);
+ await sleep(2700);await wait(synched);const before=writes,mark=transfers.length;click('#sync-now');await wait(synched);assert.equal(writes,before);assert.deepEqual(transfers.slice(mark),['meta']);
  console.log('PASS: full DOM quiz, both profiles, all tabs, consolidation feedback maintained, conflict retry, offline recovery, no redundant upload');dom.window.close();
 })().catch(err=>{console.error(err);dom.window.close();process.exitCode=1});

@@ -1,1 +1,7 @@
 # callesvalencia
+## Sincronización de bajo consumo
+
+- El guardado local continúa siendo inmediato. Los cambios se agrupan durante 2,5 s, con un máximo de 8 s en uso continuado; al ocultar la página, volver a estar en línea o sincronizar manualmente se conserva el comportamiento de guardado y recuperación.
+- Se guarda junto a la copia técnica la revisión `updated_at` confirmada por Supabase para la cuenta. Las comprobaciones posteriores leen solo ese campo. Si cambió o falta una copia técnica compatible, se descarga el estado completo y se ejecuta la misma fusión de tres vías.
+- Las escrituras sobre una revisión conocida envían exclusivamente las claves modificadas y eliminadas mediante la función adicional `save_calles_sync_delta(expected_updated_at, changed_values, removed_keys)`. La función debe respetar RLS y actualizar únicamente la fila de la cuenta autenticada de forma atómica; un conflicto obliga a leer de nuevo y fusionar. Las imágenes no se vuelven a enviar cuando solo cambia el progreso. La creación inicial o un formato antiguo usan la copia completa; si la función aún no existe, la app sigue usando el anterior PATCH con comprobación de revisión. No se pierde el funcionamiento sin conexión ni se cambia el catálogo.
+- Las pruebas usan datos ficticios. `node test-consolidation.cjs` y `node test-sync.cjs` verifican la lógica. Para comprobar toda la interfaz, `npm install --prefix /tmp/callesval-test jsdom@26.1.0` y `NODE_PATH=/tmp/callesval-test/node_modules node test-ui-sync.cjs`.
